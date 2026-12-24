@@ -60,25 +60,66 @@ export async function* readSSEStream<T>(
   }
 }
 
+// Reconnect backoff for watch streams. A stream that ran for at least
+// WATCH_HEALTHY_MS before ending is considered to have been healthy, which
+// resets the backoff.
+const WATCH_RETRY_BASE_MS = 1000;
+const WATCH_RETRY_MAX_MS = 30000;
+const WATCH_HEALTHY_MS = 10000;
+
+// defaultWatchRetryDelayMs returns an exponentially growing delay (1s, 2s, 4s,
+// ... capped at 30s) with +/-20% jitter so that many tabs do not reconnect in
+// lockstep after a proxy or API restart. `attempt` starts at 1.
+export function defaultWatchRetryDelayMs(attempt: number): number {
+  const base = Math.min(WATCH_RETRY_MAX_MS, WATCH_RETRY_BASE_MS * 2 ** (attempt - 1));
+  return base * (0.8 + Math.random() * 0.4);
+}
+
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 // runSeededWatch opens a Kubernetes-style list-then-watch SSE stream seeded from
 // the list's resourceVersion, so the API server does not replay every existing
 // object as an ADDED event. The seed resourceVersion is read once per connection
 // from `seedResourceVersion()` (kept out of any React effect deps by the caller
 // so a cache-advancing event never tears the stream down). If the seed is too
 // old, the server reports `WATCH_ERROR_EXPIRED`; we then `relist()` for a fresh
-// resourceVersion and reopen. A clean close or generic error stops the stream
-// (matching the pre-seeding behavior — no auto-reconnect).
+// resourceVersion and reopen.
+//
+// If the stream ends for any other reason (the server or a proxy or load
+// balancer in between closed it, a non-OK response, or a network failure), we
+// wait with exponential backoff, `relist()` to recover any events missed while
+// disconnected, and reopen. The loop only ends when `signal` is aborted.
 export async function runSeededWatch<T>(params: {
   signal: AbortSignal;
   buildUrl: (resourceVersion: string) => string;
   seedResourceVersion: () => string | undefined;
   relist: () => Promise<string | undefined>;
   onEvent: (type: string, object: T) => void;
+  retryDelayMs?: (attempt: number) => number;
 }): Promise<void> {
+  const retryDelayMs = params.retryDelayMs ?? defaultWatchRetryDelayMs;
   let resourceVersion = params.seedResourceVersion() || '';
+  let attempt = 0;
 
-  for (;;) {
+  while (!params.signal.aborted) {
     let expired = false;
+    const startedAt = Date.now();
     try {
       for await (const event of readSSEStream<T>(params.buildUrl(resourceVersion), params.signal)) {
         if ('error' in event) {
@@ -91,15 +132,27 @@ export async function runSeededWatch<T>(params: {
         params.onEvent(event.type, event.object);
       }
     } catch (_) {
-      // Aborted unmount or a network failure: stop.
+      // Aborted on unmount, or a network failure: handled below.
+    }
+
+    if (params.signal.aborted) {
       return;
     }
 
-    if (params.signal.aborted || !expired) {
-      return;
+    if (!expired) {
+      attempt = Date.now() - startedAt >= WATCH_HEALTHY_MS ? 1 : attempt + 1;
+      await sleep(retryDelayMs(attempt), params.signal);
+      if (params.signal.aborted) {
+        return;
+      }
     }
 
-    resourceVersion = (await params.relist()) || '';
+    try {
+      resourceVersion = (await params.relist()) || '';
+    } catch (_) {
+      // Reopen unseeded rather than giving up; the next failure backs off.
+      resourceVersion = '';
+    }
   }
 }
 
